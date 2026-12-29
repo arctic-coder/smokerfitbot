@@ -6,7 +6,7 @@ SmokerFitBot is a Telegram bot for personalized fitness coaching (Python 3.10, a
 
 ## Tech stack
 
-- **Language:** Python 3.10.13
+- **Language:** Python 3.10.22
 - **Bot framework:** aiogram 3.15.0 (async Telegram Bot API; Routers + `F` filters, in-memory FSM storage)
 - **Database:** PostgreSQL via asyncpg connection pool
 - **Payments:** Yookassa SDK 3.3.0
