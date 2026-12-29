@@ -1,11 +1,12 @@
-import asyncio
 import logging
 import os
+from contextlib import asynccontextmanager
+from unittest.mock import AsyncMock, patch
 
 import asyncpg
 import pytest
 
-from db import init_db
+import db as db_module
 
 log = logging.getLogger(__name__)
 
@@ -14,47 +15,66 @@ TEST_DB_DSN = os.getenv(
     "postgresql://postgres:postgres@localhost:5432/smokerfit_test",
 )
 
-_pg_pool_instance = None
-_pg_available = None
+# None — ещё не проверяли; True/False — результат первой попытки подключения
+_pg_available: bool | None = None
 
 
-@pytest.fixture(scope="session")
-def event_loop():
-    loop = asyncio.get_event_loop_policy().new_event_loop()
-    yield loop
-    loop.close()
-
-
-@pytest.fixture(scope="session")
-async def pg_pool():
-    global _pg_pool_instance, _pg_available
+@pytest.fixture
+async def db():
+    """
+    Реальная PostgreSQL для интеграционных тестов (opt-in: запрашивайте фикстуру явно).
+    Поднимается через `docker-compose -f docker-compose.test.yml up -d db`.
+    Если БД недоступна — тест пропускается.
+    """
+    global _pg_available
+    if _pg_available is False:
+        pytest.skip("Test PostgreSQL not available")
     try:
-        pool = await asyncpg.create_pool(dsn=TEST_DB_DSN, min_size=1, max_size=5)
-        os.environ["DATABASE_URL"] = TEST_DB_DSN
-        await init_db()
-        _pg_pool_instance = pool
-        _pg_available = True
-        yield pool
-        await pool.close()
+        conn = await asyncpg.connect(TEST_DB_DSN, timeout=5)
+        await conn.close()
     except Exception as exc:
-        log.warning("Could not connect to test PostgreSQL (%s). DB-dependent tests will be skipped.", exc)
         _pg_available = False
-        yield None
+        log.warning("Could not connect to test PostgreSQL (%s)", exc)
+        pytest.skip(f"Test PostgreSQL not available: {exc}")
+    _pg_available = True
 
-
-@pytest.fixture(autouse=True)
-async def _db_clean(pg_pool):
-    if pg_pool is None:
-        yield
-        return
-    async with pg_pool.acquire() as conn:
+    os.environ["DATABASE_URL"] = TEST_DB_DSN
+    db_module.pool = None
+    await db_module.init_db()
+    async with db_module.acquire_conn() as conn:
         await conn.execute("TRUNCATE users, subscriptions, payments, promocodes RESTART IDENTITY CASCADE")
-    yield
+    try:
+        yield db_module
+    finally:
+        await db_module.close_db()
 
 
-def requires_db(fn):
-    """Decorator to skip a test if the test DB is unavailable."""
-    return pytest.mark.skipif(
-        not _pg_available if _pg_available is not None else True,
-        reason="Test PostgreSQL not available",
-    )(fn)
+class FakeTx:
+    """Подмена db.transaction(): фиксирует commit/rollback, отдаёт фиктивное соединение."""
+
+    def __init__(self):
+        self.conn = object()
+        self.committed = 0
+        self.rolled_back = 0
+
+    @asynccontextmanager
+    async def __call__(self):
+        try:
+            yield self.conn
+        except BaseException:
+            self.rolled_back += 1
+            raise
+        else:
+            self.committed += 1
+
+
+@pytest.fixture
+def fake_tx():
+    """Изолирует billing.service от реальной БД в части транзакций и защиты от двойного списания."""
+    tx = FakeTx()
+    with (
+        patch("billing.service.transaction", new=tx),
+        patch("billing.service.lock_user_billing", new=AsyncMock()),
+        patch("billing.service.get_unapplied_succeeded_payment_id", new=AsyncMock(return_value=None)),
+    ):
+        yield tx

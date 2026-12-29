@@ -10,6 +10,7 @@ log = logging.getLogger(__name__)
 
 
 # currently only succeed webhooks. NEED TO BE CONFIGURED IN YOOKASSA SHOP
+# 200 — обработано (или платёж нам неизвестен); 500 — сбой обработки, ЮKassa повторит.
 async def yookassa_webhook(request: web.Request) -> web.Response:
     try:
         data = await request.json()
@@ -34,7 +35,11 @@ async def yookassa_webhook(request: web.Request) -> web.Response:
             uid = await get_user_id_by_payment_id(payment_id)
             if uid:
                 await check_and_activate(uid, payment_id)
+            else:
+                log.warning("yookassa_webhook: unknown payment_id=%s, ignoring", payment_id)
         except Exception as e:
             log.exception("yookassa_webhook failed: %s", e)
-            # возвращаем 200/ok, чтобы YooKassa не спамила ретраями
+            # Не 200: ЮKassa повторит уведомление (ретраи до ~24 ч).
+            # Повтор безопасен — применение платежа идемпотентно (applied_at).
+            return web.Response(status=500, text="error")
     return web.Response(text="ok")

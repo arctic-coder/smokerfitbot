@@ -9,9 +9,12 @@ from db import (
     get_last_pending_payment_id,
     get_payment_confirmation_url,
     get_subscription,
+    get_unapplied_succeeded_payment_id,
     list_precharge_subscriptions,
+    lock_user_billing,
     mark_payment_applied,
     mark_precharge_sent,
+    transaction,
     upsert_payment_status,
     upsert_subscription,
 )
@@ -85,7 +88,47 @@ def _get_confirmation_url(p: object) -> str | None:
         return None
 
 
-# service.py
+async def _apply_succeeded_payment(user_id: int, p: Any, plan: str, take_payment_method: bool) -> bool:
+    """
+    Атомарно применяет успешный платёж: отметка applied_at + продление подписки
+    + отмена прочих pending — в ОДНОЙ транзакции. Если что-то упадёт, откатится всё,
+    и платёж можно будет применить повторно (вебхук-ретрай / кнопка «проверить»).
+
+    Advisory-lock на пользователя сериализует параллельные применения, а подписка
+    перечитывается внутри транзакции, чтобы продление считалось от актуального
+    current_period_end (два платежа подряд не «съедят» друг друга).
+
+    Возвращает True, если платёж применён сейчас, False — если уже был применён ранее.
+    """
+    async with transaction() as conn:
+        await lock_user_billing(conn, user_id)
+        if not await mark_payment_applied(p.id, conn=conn):
+            return False
+
+        sub = await get_subscription(user_id, conn=conn, for_update=True)
+        old_cpe = sub[3] if sub else None
+        months = 12 if plan == "year" else 1
+        new_cpe, next_charge_at = _calc_renewal_dates(old_cpe, datetime.now(timezone.utc), months)
+
+        fields: dict[str, Any] = {
+            "status": "active",
+            "current_period_end": new_cpe,
+            "next_charge_at": next_charge_at,
+            "retry_attempts": 0,
+            "precharge_notified": False,  # новый цикл — снова ждём precharge
+            "amount": int(round(float(p.amount.value) * 100)),
+            "currency": p.amount.currency,
+            "plan": plan,
+        }
+        if take_payment_method:
+            pm = getattr(p, "payment_method", None)
+            fields["payment_method_id"] = pm.id if getattr(pm, "saved", False) else (sub[2] if sub else None)
+
+        await upsert_subscription(user_id, conn=conn, **fields)
+        await cancel_other_pendings(user_id, keep_payment_id=p.id, conn=conn)
+    return True
+
+
 async def check_and_activate(user_id: int, payment_id: str) -> str:
     """
     Тянет платёж из ЮKassa, синхронизирует payments.
@@ -108,10 +151,6 @@ async def check_and_activate(user_id: int, payment_id: str) -> str:
 
     # 2) Ветвление по статусу
     if p.status == "succeeded":
-        first_time = await mark_payment_applied(payment_id)
-        if not first_time:
-            return "succeeded"
-
         plan = None
         try:
             md = getattr(p, "metadata", None)
@@ -121,29 +160,7 @@ async def check_and_activate(user_id: int, payment_id: str) -> str:
         if plan not in ("month", "year"):
             plan = "month"
 
-        sub = await get_subscription(user_id)
-        old_cpe = sub[3] if sub else None
-        now = datetime.now(timezone.utc)
-        months = 12 if plan == "year" else 1
-        new_cpe, next_charge_at = _calc_renewal_dates(old_cpe, now, months)
-
-        await upsert_subscription(
-            user_id,
-            status="active",
-            payment_method_id=(
-                p.payment_method.id
-                if getattr(getattr(p, "payment_method", None), "saved", False)
-                else (sub[2] if sub else None)
-            ),
-            current_period_end=new_cpe,
-            next_charge_at=next_charge_at,
-            retry_attempts=0,
-            precharge_notified=False,
-            amount=int(round(float(p.amount.value) * 100)),
-            currency=p.amount.currency,
-            plan=plan,
-        )
-        await cancel_other_pendings(user_id, keep_payment_id=payment_id)
+        await _apply_succeeded_payment(user_id, p, plan, take_payment_method=True)
         return "succeeded"
 
     if p.status in ("pending", "waiting_for_capture"):
@@ -247,7 +264,7 @@ async def charge_recurring(user_id: int, notifier: Notifier = None) -> str:
     if not sub:
         return "skipped"
 
-    status, pmid, cpe, nca = sub[1], sub[2], sub[3], sub[4]
+    status, pmid, nca = sub[1], sub[2], sub[4]
     plan = (sub[10] if len(sub) > 10 else None) or "month"
     retry_attempts = (sub[11] if len(sub) > 11 else 0) or 0
     now = datetime.now(timezone.utc)
@@ -283,8 +300,20 @@ async def charge_recurring(user_id: int, notifier: Notifier = None) -> str:
         if p and p.status in ("pending", "waiting_for_capture"):
             return "pending"
 
+    # Уже есть успешное, но не применённое списание (например, продление упало
+    # после оплаты) — применяем его вместо нового списания, чтобы не взять деньги дважды.
+    unapplied = await get_unapplied_succeeded_payment_id(user_id)
+    if unapplied:
+        log.warning("charge_recurring: applying unapplied succeeded payment %s for user_id=%s", unapplied, user_id)
+        res = await check_and_activate(user_id, unapplied)
+        if res == "succeeded" and notifier is not None:
+            try:
+                await notifier(user_id, "charged_success", {"plan": plan})
+            except Exception:
+                log.exception("success notify failed for user_id=%s", user_id)
+        return res
+
     # Создаём рекуррентный платёж (передаём email!)
-    months = 12 if plan == "year" else 1
     payment = await create_recurring_payment(pmid, user_id, sub_email, plan)
 
     amount_int = int(round(float(payment.amount.value) * 100))
@@ -293,33 +322,9 @@ async def charge_recurring(user_id: int, notifier: Notifier = None) -> str:
     )
 
     if payment.status == "succeeded":
-        # ИДЕМПОТЕНТНОСТЬ: применяем платёж только один раз на все гонки (вебхук/проверка)
-        first_time = await mark_payment_applied(payment.id)
-        if not first_time:
-            # этот платёж уже применяли — просто сообщаем успех, не продлеваем ещё раз
-            if notifier is not None:
-                try:
-                    await notifier(user_id, "charged_success", {"plan": plan})
-                except Exception:
-                    log.exception("success notify failed for user_id=%s (idempotent)", user_id)
-            return "succeeded"
-
-        # продлеваем на месяц (от cpe, если он в будущем; иначе от now)
-        new_cpe, next_charge_at = _calc_renewal_dates(cpe, now, months)
-        await upsert_subscription(
-            user_id,
-            status="active",
-            current_period_end=new_cpe,
-            next_charge_at=next_charge_at,
-            retry_attempts=0,
-            precharge_notified=False,  # новый цикл — снова ждём precharge
-            amount=int(round(float(payment.amount.value) * 100)),
-            currency=payment.amount.currency,
-            plan=plan,
-        )
-
-        # удаляем прочие "висящие" pending этого пользователя
-        _ = await cancel_other_pendings(user_id, keep_payment_id=payment.id)
+        # Применение идемпотентно и атомарно (см. _apply_succeeded_payment).
+        # Если платёж уже применили (вебхук/проверка) — просто сообщаем успех.
+        await _apply_succeeded_payment(user_id, payment, plan, take_payment_method=False)
         if notifier is not None:
             try:
                 await notifier(user_id, "charged_success", {"plan": plan})

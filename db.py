@@ -25,7 +25,7 @@ async def acquire_conn():
     """
     global pool
     if pool is None:
-        conn = await asyncpg.connect(PG_DSN)
+        conn = await asyncpg.connect(_dsn())
         try:
             yield conn
         finally:
@@ -33,6 +33,40 @@ async def acquire_conn():
     else:
         async with pool.acquire() as conn:
             yield conn
+
+
+def _dsn() -> str | None:
+    # читаем при вызове, а не при импорте: тесты/скрипты могут выставить DATABASE_URL позже
+    return os.getenv("DATABASE_URL") or PG_DSN
+
+
+@asynccontextmanager
+async def _conn_or_acquire(conn: asyncpg.Connection | None):
+    """Использовать переданное соединение (например, внутри транзакции) или взять новое."""
+    if conn is not None:
+        yield conn
+    else:
+        async with acquire_conn() as c:
+            yield c
+
+
+@asynccontextmanager
+async def transaction():
+    """
+    Одна транзакция на одном соединении. Передавайте полученный conn
+    в функции db.* (параметр conn=), чтобы они выполнились атомарно.
+    """
+    async with acquire_conn() as conn, conn.transaction():
+        yield conn
+
+
+async def lock_user_billing(conn: asyncpg.Connection, user_id: int) -> None:
+    """
+    Транзакционная advisory-блокировка на пользователя: сериализует применение
+    платежей одного пользователя (вебхук / кнопка «проверить» / автосписание),
+    даже если строки в subscriptions ещё нет. Снимается при COMMIT/ROLLBACK.
+    """
+    await conn.execute("SELECT pg_advisory_xact_lock($1::bigint)", user_id)
 
 
 # ---------- helpers ----------
@@ -141,11 +175,14 @@ async def set_subscription_email(user_id: int, email: str) -> None:
     await upsert_subscription(user_id, email=email)
 
 
-async def upsert_subscription(user_id: int, **fields: object) -> None:
+async def upsert_subscription(user_id: int, conn: asyncpg.Connection | None = None, **fields: object) -> None:
     """
     Апсерт подписки с защитой:
     - если уже ACTIVE и период не истёк, запрещаем понижать статус;
     - запрещаем укорачивать current_period_end.
+    Чтение и запись выполняются в одной транзакции с SELECT ... FOR UPDATE,
+    поэтому параллельные апсерты не затирают друг друга.
+    conn — соединение внешней транзакции (тогда работаем внутри неё).
     """
 
     def _norm_plan(v: object) -> str | None:
@@ -163,7 +200,8 @@ async def upsert_subscription(user_id: int, **fields: object) -> None:
 
         old_status = existing_row["status"]
         old_cpe = existing_row["current_period_end"]
-        old_plan = (existing_row.get("plan") if isinstance(existing_row, dict) else None) or "month"
+        # asyncpg.Record — не dict, поэтому читаем по ключу
+        old_plan = existing_row["plan"] or "month"
 
         old_cpe_dt = _parse_iso(old_cpe)
         now_dt = datetime.now(timezone.utc)
@@ -192,24 +230,25 @@ async def upsert_subscription(user_id: int, **fields: object) -> None:
 
         return new
 
-    async with acquire_conn() as conn:
-        row = await conn.fetchrow("SELECT * FROM subscriptions WHERE user_id = $1", user_id)
+    async with _conn_or_acquire(conn) as c, c.transaction():
+        row = await c.fetchrow("SELECT * FROM subscriptions WHERE user_id = $1 FOR UPDATE", user_id)
         fields = _sanitize(row, fields)
 
-    # нормализуем TIMESTAMP-поля
-    for k in ("current_period_end", "next_charge_at"):
-        if k in fields:
-            fields[k] = _to_pg_timestamp(fields[k])
+        # нормализуем TIMESTAMP-поля
+        for k in ("current_period_end", "next_charge_at"):
+            if k in fields:
+                fields[k] = _to_pg_timestamp(fields[k])
 
-    cols = list(fields.keys())
-    vals = list(fields.values())
-    set_clause = ", ".join([f"{c} = EXCLUDED.{c}" for c in cols] + ["updated_at = EXCLUDED.updated_at"])
+        cols = list(fields.keys())
+        vals = list(fields.values())
+        set_clause = ", ".join([f"{col} = EXCLUDED.{col}" for col in cols] + ["updated_at = EXCLUDED.updated_at"])
+        insert_cols = ", ".join(["user_id", *cols, "created_at", "updated_at"])
+        placeholders = ", ".join(["$1", *(f"${i + 2}" for i in range(len(vals))), "NOW()", "NOW()"])
 
-    async with acquire_conn() as conn:
-        await conn.execute(
+        await c.execute(
             f"""
-            INSERT INTO subscriptions (user_id, {", ".join(cols)}, created_at, updated_at)
-            VALUES ($1, {", ".join(f"${i + 2}" for i in range(len(vals)))}, NOW(), NOW())
+            INSERT INTO subscriptions ({insert_cols})
+            VALUES ({placeholders})
             ON CONFLICT (user_id) DO UPDATE SET {set_clause}
         """,
             user_id,
@@ -217,9 +256,13 @@ async def upsert_subscription(user_id: int, **fields: object) -> None:
         )
 
 
-async def get_subscription(user_id: int) -> tuple | None:
-    async with acquire_conn() as conn:
-        row = await conn.fetchrow("SELECT * FROM subscriptions WHERE user_id = $1", user_id)
+async def get_subscription(
+    user_id: int, conn: asyncpg.Connection | None = None, for_update: bool = False
+) -> tuple | None:
+    """for_update=True имеет смысл только внутри транзакции (conn от transaction())."""
+    sql = "SELECT * FROM subscriptions WHERE user_id = $1" + (" FOR UPDATE" if for_update else "")
+    async with _conn_or_acquire(conn) as c:
+        row = await c.fetchrow(sql, user_id)
 
     if row:
         return (
@@ -290,13 +333,15 @@ async def insert_payment(user_id: int, payment_id: str, amount: int, currency: s
         )
 
 
-async def mark_payment_applied(payment_id: str) -> bool:
+async def mark_payment_applied(payment_id: str, conn: asyncpg.Connection | None = None) -> bool:
     """
     Ставит applied_at=NOW(), но только если было NULL.
     Возвращает True, если мы ПЕРВЫМИ отметили платёж как применённый.
+    Вызывайте внутри transaction() вместе с продлением подписки: иначе при сбое
+    продления платёж останется помеченным, а подписка — не продлённой.
     """
-    async with acquire_conn() as conn:
-        row = await conn.fetchrow(
+    async with _conn_or_acquire(conn) as c:
+        row = await c.fetchrow(
             "UPDATE payments SET applied_at = NOW() WHERE payment_id = $1 AND applied_at IS NULL RETURNING applied_at",
             payment_id,
         )
@@ -382,6 +427,25 @@ async def get_last_pending_payment_id(user_id: int) -> str | None:
     return row["payment_id"] if row else None
 
 
+async def get_unapplied_succeeded_payment_id(user_id: int) -> str | None:
+    """
+    Успешный платёж пользователя, который ещё не применён к подписке
+    (например, продление упало после списания). Нужен, чтобы не списать повторно.
+    """
+    async with acquire_conn() as conn:
+        row = await conn.fetchrow(
+            """
+            SELECT payment_id
+            FROM payments
+            WHERE user_id = $1 AND status = 'succeeded' AND applied_at IS NULL
+            ORDER BY created_at DESC
+            LIMIT 1
+        """,
+            user_id,
+        )
+    return row["payment_id"] if row else None
+
+
 async def has_active_promocodes() -> bool:
     async with acquire_conn() as conn:
         row = await conn.fetchrow("""
@@ -445,13 +509,13 @@ async def list_due_subscriptions(now_dt: datetime) -> list[int]:
         return [r["user_id"] for r in rows]
 
 
-async def cancel_other_pendings(user_id: int, keep_payment_id: str) -> int:
+async def cancel_other_pendings(user_id: int, keep_payment_id: str, conn: asyncpg.Connection | None = None) -> int:
     """
     Локально помечает ВСЕ другие платежи пользователя со статусом pending/waiting_for_capture
     как 'canceled', кроме указанного keep_payment_id. Возвращает число обновлённых строк.
     """
-    async with acquire_conn() as conn:
-        res = await conn.execute(
+    async with _conn_or_acquire(conn) as c:
+        res = await c.execute(
             """
             UPDATE payments
             SET status = 'canceled'
@@ -549,7 +613,7 @@ async def init_db() -> None:
     if p is None:
         min_size = int(os.getenv("PGPOOL_MIN", "1"))
         max_size = int(os.getenv("PGPOOL_MAX", "10"))
-        p = await asyncpg.create_pool(dsn=PG_DSN, min_size=min_size, max_size=max_size)
+        p = await asyncpg.create_pool(dsn=_dsn(), min_size=min_size, max_size=max_size)
         pool = p
     async with p.acquire() as conn:
         await _init_users_pg(conn)
