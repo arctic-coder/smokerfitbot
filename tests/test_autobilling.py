@@ -33,3 +33,19 @@ async def test_due_subscriptions_various_results():
     assert result == expected
     m_list_due.assert_awaited_once()
     assert m_charge_recurring.await_count == len(due_users)
+
+
+async def test_one_user_error_does_not_stop_others():
+    async def fake_charge(user_id: int, notifier=None):
+        if user_id == 202:
+            raise RuntimeError("yookassa down")
+        return "succeeded"
+
+    with (
+        patch("db.list_due_subscriptions", new=AsyncMock(return_value=[101, 202, 303])),
+        patch("billing.service.charge_recurring", new=AsyncMock(side_effect=fake_charge)) as m_charge_recurring,
+    ):
+        result = await svc.charge_due_subscriptions()
+    assert m_charge_recurring.await_count == 3
+    assert result["succeeded"] == 2
+    assert result["error"] == 1

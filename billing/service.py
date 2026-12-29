@@ -372,7 +372,13 @@ async def charge_due_subscriptions(notifier: Notifier = None) -> dict[str, int]:
     due = await list_due_subscriptions(now_dt)
     results = {"succeeded": 0, "pending": 0, "failed": 0, "skipped": 0}
     for user_id in due:
-        res = await charge_recurring(user_id, notifier=notifier)
+        # Сбой у одного пользователя (сеть ЮKassa, БД) не должен останавливать списания остальных.
+        # Пользователь останется «due» и будет обработан на следующем тике.
+        try:
+            res = await charge_recurring(user_id, notifier=notifier)
+        except Exception:
+            log.exception("charge_recurring failed for user_id=%s", user_id)
+            res = "error"
         results[res] = results.get(res, 0) + 1
     return results
 
