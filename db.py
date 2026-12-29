@@ -427,10 +427,13 @@ async def get_last_pending_payment_id(user_id: int) -> str | None:
     return row["payment_id"] if row else None
 
 
-async def get_unapplied_succeeded_payment_id(user_id: int) -> str | None:
+async def get_unapplied_succeeded_payment_id(user_id: int, max_age_days: int = 3) -> str | None:
     """
-    Успешный платёж пользователя, который ещё не применён к подписке
+    Недавний успешный платёж пользователя, который ещё не применён к подписке
     (например, продление упало после списания). Нужен, чтобы не списать повторно.
+    Окно по created_at отсекает старые платежи, созданные до появления applied_at
+    (у них applied_at IS NULL, хотя они давно применены), — иначе они дали бы
+    бесплатное продление.
     """
     async with acquire_conn() as conn:
         row = await conn.fetchrow(
@@ -438,10 +441,12 @@ async def get_unapplied_succeeded_payment_id(user_id: int) -> str | None:
             SELECT payment_id
             FROM payments
             WHERE user_id = $1 AND status = 'succeeded' AND applied_at IS NULL
+              AND created_at > NOW() - make_interval(days => $2)
             ORDER BY created_at DESC
             LIMIT 1
         """,
             user_id,
+            max_age_days,
         )
     return row["payment_id"] if row else None
 

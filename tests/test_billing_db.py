@@ -86,3 +86,13 @@ async def test_upsert_with_no_effective_fields(db):
     await db.upsert_subscription(42, status="active", plan="year", current_period_end=future)
     await db.upsert_subscription(42, plan="bogus")  # все поля отброшены — не должно падать
     assert (await db.get_subscription(42))[1] == "active"
+
+
+async def test_old_unapplied_payment_is_ignored_by_double_charge_guard(db):
+    # платежи до появления applied_at (2025-08) имеют applied_at IS NULL — их нельзя «применять» повторно
+    async with db.acquire_conn() as conn:
+        await conn.execute(
+            """INSERT INTO payments (user_id, payment_id, amount, currency, status, created_at, raw)
+               VALUES (42, 'legacy', 35000, 'RUB', 'succeeded', NOW() - INTERVAL '30 days', '{}')"""
+        )
+    assert await db.get_unapplied_succeeded_payment_id(42) is None
